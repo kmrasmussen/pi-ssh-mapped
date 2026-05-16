@@ -1,0 +1,9 @@
+{
+  "name": "@pi/ssh-mapped",
+  "version": "1.0.0",
+  "description": "Route pi's 4 core tools (read, bash, edit, write) over SSH to a remote host. Works as if the filesystem is local.",
+  "keywords": ["pi-package", "ssh", "remote", "transport"],
+  "pi": {
+    "extensions": ["./extensions"]
+  }
+}
