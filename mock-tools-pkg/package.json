@@ -1,0 +1,9 @@
+{
+  "name": "@pi/mock-tools",
+  "version": "1.0.0",
+  "description": "Mock implementations of pi's 4 core tools (read, bash, edit, write) that return realistic fake data following the same return schemas",
+  "keywords": ["pi-package", "mock", "testing", "development"],
+  "pi": {
+    "extensions": ["./extensions"]
+  }
+}
