@@ -676,10 +676,31 @@ export default function (pi: ExtensionAPI) {
 
   // ── Update system prompt ──────────────────────────────────────────────
   pi.on("before_agent_start", async (event) => {
-    if (!connection) return;
+    const promptTarget = connection
+      ? {
+          remote: connection.remote,
+          port: connection.port,
+          remoteCwd: connection.remoteCwd,
+        }
+      : pendingTarget
+        ? pendingPromptTarget(pendingTarget.raw, pendingTarget.port)
+        : null;
+    if (!promptTarget) return;
     const localPrefix = `Current working directory: ${localCwd}`;
-    const remotePrefix = `Current working directory: ${connection.remoteCwd} (via SSH ${connection.remote}, port ${connection.port})`;
+    const remotePrefix = [
+      `Current working directory: ${promptTarget.remoteCwd} (via SSH ${promptTarget.remote}, port ${promptTarget.port})`,
+      "The local operator checkout path is not available inside this target; use only guest paths.",
+    ].join("\n");
     if (!event.systemPrompt.includes(localPrefix)) return;
     return { systemPrompt: event.systemPrompt.replace(localPrefix, remotePrefix) };
   });
+}
+
+function pendingPromptTarget(raw: string, port: number): { remote: string; port: number; remoteCwd: string } {
+  const parsed = parseSshFlag(raw);
+  return {
+    remote: parsed.remote,
+    port,
+    remoteCwd: parsed.remotePath ?? "/",
+  };
 }
