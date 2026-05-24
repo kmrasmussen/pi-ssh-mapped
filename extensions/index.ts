@@ -18,7 +18,7 @@
  * Debug: set PI_SSH_DEBUG=1 for verbose tracing.
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -31,6 +31,7 @@ import {
   type ReadOperations,
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
+import { buildRemoteBashScript } from "./remote-bash-wrapper.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -60,32 +61,12 @@ interface RemoteTransport {
   writeFile(remotePath: string, content: Buffer): Promise<void>;
 }
 
-interface RunningCommand {
-  startMarker: string;
-  endMarker: string;
-  timeout?: number;
-  onData: (chunk: Buffer) => void;
-  signal?: AbortSignal;
-  aborted: boolean;
-  timedOut: boolean;
-  timeoutHandle?: NodeJS.Timeout;
-  abortHandler?: () => void;
-  stdoutChunks: Buffer[];
-  stderrChunks: Buffer[];
-  resolve: (value: { exitCode: number | null }) => void;
-  reject: (error: Error) => void;
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 function shellQuote(v: string): string {
   return `'${v.replace(/'/g, `'"'"'`)}'`;
-}
-
-function escapeRegex(v: string): string {
-  return v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function mapLocalPathToRemote(path: string, conn: SshConnection): string {
@@ -105,13 +86,6 @@ const SSH_BASE_ARGS = [
   "-o", "StrictHostKeyChecking=no",
   "-o", "UserKnownHostsFile=/dev/null",
   "-o", "LogLevel=ERROR",
-];
-
-const SSH_MASTER_ARGS = [
-  ...SSH_BASE_ARGS,
-  "-o", "ControlMaster=auto",
-  "-o", "ControlPersist=600",
-  "-o", "ControlPath=/tmp/pi-ssh-mapped-%C",
 ];
 
 const DEFAULT_EXEC_TIMEOUT = 300;
@@ -153,30 +127,6 @@ async function sshExec(
 }
 
 // ---------------------------------------------------------------------------
-// Delimited output parser
-// ---------------------------------------------------------------------------
-
-function parseDelimitedOutput(text: string, start: string, end: string): { output: string; exitCode: number | null } | null {
-  const t = text.replace(/\r\n/g, "\n");
-  const er = new RegExp(`(^|\\n)${escapeRegex(end)}:(-?\\d+)(?=\\n|$)`);
-  const em = er.exec(t);
-  if (!em) return null;
-  const endStart = em.index + em[1].length;
-  const sr = new RegExp(`(^|\\n)${escapeRegex(start)}(?=\\n|$)`, "g");
-  let startEnd = 0, found = false;
-  while (true) {
-    const sm = sr.exec(t);
-    if (!sm || sm.index + sm[1].length >= endStart) break;
-    found = true;
-    startEnd = sm.index + sm[1].length + start.length;
-    if (t[startEnd] === "\n") startEnd++;
-  }
-  if (!found) return null;
-  const ec = Number(em[2]);
-  return { output: t.slice(startEnd, endStart), exitCode: Number.isNaN(ec) ? null : ec };
-}
-
-// ---------------------------------------------------------------------------
 // Command queue (serializes one-shot and persistent operations)
 // ---------------------------------------------------------------------------
 
@@ -190,187 +140,81 @@ class CommandQueue {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent remote shell (PTY)
+// One-shot remote bash
 // ---------------------------------------------------------------------------
 
-class PersistentShell {
-  private child: ChildProcessWithoutNullStreams | null = null;
-  private running: RunningCommand | null = null;
-  private disposed = false;
-  private streamPos = 0;
-  private seenStart = false;
-  private startEnd = 0;
-  private conn: SshConnection;
-  private ready = false;
-  private readyResolve: (() => void) | null = null;
-  private readyPromise: Promise<void> = Promise.resolve();
+async function execRemoteBash(
+  conn: SshConnection,
+  command: string,
+  cwd: string,
+  opts: { onData: (d: Buffer) => void; signal?: AbortSignal; timeout?: number },
+): Promise<{ exitCode: number | null }> {
+  const remoteCwd = mapLocalPathToRemote(cwd, conn);
+  const timeout = opts.timeout ?? DEFAULT_EXEC_TIMEOUT;
+  const script = buildRemoteBashScript(command, remoteCwd, timeout);
 
-  constructor(c: SshConnection) { this.conn = c; }
+  return new Promise((resolve, reject) => {
+    const child = spawn("ssh", [
+      ...SSH_BASE_ARGS,
+      "-p", String(conn.port),
+      conn.remote,
+      "bash --noprofile --norc -s",
+    ], { stdio: ["pipe", "pipe", "pipe"] });
 
-  private resetReady() {
-    this.ready = false;
-    this.readyPromise = new Promise((r) => { this.readyResolve = r; });
-  }
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let timeoutHandle: NodeJS.Timeout | undefined;
 
-  async dispose() {
-    this.disposed = true;
-    if (this.running) { this.running.reject(new Error("disposed")); this.running = null; }
-    if (this.child && !this.child.killed) this.child.kill();
-    this.child = null;
-  }
+    const finishReject = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const cleanup = () => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
+    };
+    const terminate = () => {
+      if (!child.killed) child.kill();
+    };
+    const onAbort = () => {
+      aborted = true;
+      terminate();
+    };
 
-  exec(cmd: string, cwd: string, opts: { onData: (d: Buffer) => void; signal?: AbortSignal; timeout?: number }) {
-    return this.execOne(cmd, cwd, opts);
-  }
-
-  private async ensure() {
-    if (this.disposed) throw new Error("disposed");
-    if (this.child && !this.child.killed) {
-      if (this.ready) return;
-      return this.readyPromise;
-    }
-    debug("spawning persistent SSH shell");
-    this.resetReady();
-    const c = spawn("ssh", [...SSH_MASTER_ARGS, "-p", String(this.conn.port), "-tt", this.conn.remote], {
-      stdio: ["pipe", "pipe", "pipe"],
+    child.stdout.on("data", opts.onData);
+    child.stderr.on("data", opts.onData);
+    child.on("error", (error) => {
+      cleanup();
+      finishReject(error);
     });
-    c.on("error", (e) => { this.running?.reject(e); this.cleanup(); });
-    c.on("close", (code) => {
-      debug(`SSH process closed (exit ${code})`);
-      this.running?.reject(new Error("SSH closed"));
-      this.cleanup();
-      this.child = null;
-      this.resetReady();
+    child.on("close", (code) => {
+      cleanup();
+      if (settled) return;
+      settled = true;
+      if (aborted) {
+        reject(new Error("aborted"));
+      } else if (timedOut || (timeout > 0 && code === 124)) {
+        reject(new Error(`timeout:${timeout}`));
+      } else {
+        resolve({ exitCode: code });
+      }
     });
-    c.stdout.on("data", (d: Buffer) => this.onStdout(d));
-    c.stderr.on("data", () => {});
-    this.child = c;
 
-    this.child.stdin.write(
-      "stty -echo 2>/dev/null||true; unset PROMPT_COMMAND 2>/dev/null||true; " +
-      "PS1=''; PS2=''; PROMPT=''; RPROMPT=''; " +
-      "export PAGER=cat GIT_PAGER=cat GIT_TERMINAL_PROMPT=0; " +
-      `cd -- ${shellQuote(this.conn.remoteCwd)}; echo '__PI_SSH_READY__'\n`,
-    );
-    await this.readyPromise;
-  }
-
-  private onStdout(chunk: Buffer) {
-    const r = this.running;
-    if (!r) {
-      const txt = chunk.toString("utf-8");
-      if (txt.includes("__PI_SSH_READY__") && !this.ready) {
-        this.ready = true;
-        if (this.readyResolve) { this.readyResolve(); this.readyResolve = null; }
-        debug("persistent shell ready");
-      }
-      return;
+    if (timeout > 0) {
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, (timeout + 5) * 1000);
     }
-    r.stdoutChunks.push(chunk);
-    this.streamInc();
-    this.tryFinish();
-  }
-
-  private normalize(t: string) { return t.replace(/\r\n/g, "\n"); }
-
-  private streamInc() {
-    const r = this.running;
-    if (!r) return;
-    const raw = Buffer.concat(r.stdoutChunks).toString("utf-8");
-    const txt = this.normalize(raw);
-    if (!this.seenStart) {
-      const m = new RegExp(`(^|\\n)${escapeRegex(r.startMarker)}\\n`).exec(txt);
-      if (!m) return;
-      this.seenStart = true;
-      this.startEnd = m.index + m[0].length;
-      this.streamPos = 0;
+    if (opts.signal) {
+      if (opts.signal.aborted) onAbort();
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
     }
-    const out = txt.slice(this.startEnd);
-    const prefix = "__PI_SSH_DONE_";
-    let safe = out.length;
-    const nl = out.lastIndexOf("\n");
-    if (nl >= 0) {
-      const tail = out.slice(nl + 1);
-      if (!tail.length || tail.includes(prefix) || prefix.startsWith(tail.trimEnd())) safe = nl + 1;
-      if (safe === nl + 1) {
-        const pnl = out.lastIndexOf("\n", nl - 1);
-        if (out.slice(pnl + 1, nl).includes(prefix)) safe = Math.max(0, pnl + 1);
-      }
-    } else if (out.includes(prefix) || prefix.startsWith(out.trimEnd())) {
-      safe = 0;
-    }
-    if (safe > this.streamPos) {
-      r.onData(Buffer.from(out.slice(this.streamPos, safe), "utf-8"));
-      this.streamPos = safe;
-    }
-  }
 
-  private tryFinish() {
-    const r = this.running;
-    if (!r) return;
-    const raw = Buffer.concat(r.stdoutChunks).toString("utf-8");
-    const p = parseDelimitedOutput(raw, r.startMarker, r.endMarker);
-    if (!p) return;
-    if (this.streamPos < p.output.length) r.onData(Buffer.from(p.output.slice(this.streamPos), "utf-8"));
-    this.cleanup();
-    if (r.timedOut) { r.reject(new Error(`timeout:${r.timeout}`)); return; }
-    if (r.aborted) { r.reject(new Error("aborted")); return; }
-    r.resolve({ exitCode: p.exitCode });
-  }
-
-  private cleanup() {
-    if (!this.running) return;
-    clearTimeout(this.running.timeoutHandle);
-    if (this.running.signal && this.running.abortHandler)
-      this.running.signal.removeEventListener("abort", this.running.abortHandler);
-    this.running = null;
-  }
-
-  private interrupt() { this.child?.stdin.write("\x03"); }
-
-  private async execOne(
-    cmd: string, cwd: string,
-    opts: { onData: (d: Buffer) => void; signal?: AbortSignal; timeout?: number },
-  ): Promise<{ exitCode: number | null }> {
-    await this.ensure();
-    if (!this.child || this.child.killed) throw new Error("no shell");
-
-    const uid = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
-    const start = `__PI_SSH_BEG_${uid}__`;
-    const end = `__PI_SSH_DONE_${uid}__`;
-    const rc = mapLocalPathToRemote(cwd, this.conn);
-    const needsEnc = cmd.includes("\n");
-    const execPart = needsEnc
-      ? `eval "$(printf '%s' '${Buffer.from(cmd).toString("base64")}' | base64 -d)"`
-      : `{ ${cmd}; }`;
-    const wrapped = [
-      `printf '${start}\\n'`,
-      `if cd -- ${shellQuote(rc)}; then ${execPart} </dev/null; __ec=$?; else __ec=$?; fi`,
-      `printf '\\n${end}:%s\\n' "$__ec"`,
-    ].join("; ");
-
-    this.streamPos = this.seenStart = 0;
-    const to = opts.timeout ?? DEFAULT_EXEC_TIMEOUT;
-
-    return new Promise((resolve, reject) => {
-      const r: RunningCommand = {
-        startMarker: start, endMarker: end, timeout: to,
-        onData: opts.onData, signal: opts.signal,
-        aborted: false, timedOut: false,
-        stdoutChunks: [], stderrChunks: [], resolve, reject,
-      };
-      if (to > 0) {
-        r.timeoutHandle = setTimeout(() => { r.timedOut = true; this.interrupt(); }, to * 1000);
-      }
-      if (opts.signal) {
-        r.abortHandler = () => { r.aborted = true; this.interrupt(); };
-        if (opts.signal.aborted) r.abortHandler();
-        else opts.signal.addEventListener("abort", r.abortHandler, { once: true });
-      }
-      this.running = r;
-      this.child!.stdin.write(`${wrapped}\n`);
-    });
-  }
+    child.stdin.end(script);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -379,14 +223,13 @@ class PersistentShell {
 
 class SshTransport implements RemoteTransport {
   private conn: SshConnection;
-  private shell: PersistentShell;
   private queue = new CommandQueue();
 
-  constructor(c: SshConnection) { this.conn = c; this.shell = new PersistentShell(c); }
-  async dispose() { await this.shell.dispose(); }
+  constructor(c: SshConnection) { this.conn = c; }
+  async dispose() {}
 
   exec(cmd: string, cwd: string, opts: { onData: (d: Buffer) => void; signal?: AbortSignal; timeout?: number }) {
-    return this.queue.enqueue(() => this.shell.exec(cmd, cwd, opts));
+    return this.queue.enqueue(() => execRemoteBash(this.conn, cmd, cwd, opts));
   }
 
   async readFile(path: string): Promise<Buffer> {
@@ -432,7 +275,7 @@ class SshTransport implements RemoteTransport {
   private run(cmd: string): Promise<Buffer> {
     const chunks: Buffer[] = [];
     return this.queue.enqueue(async () => {
-      const r = await this.shell.exec(cmd, this.conn.localCwd, { onData: (d) => chunks.push(d) });
+      const r = await execRemoteBash(this.conn, cmd, this.conn.localCwd, { onData: (d) => chunks.push(d) });
       if (r.exitCode !== 0) throw new Error(`command failed (exit ${r.exitCode})`);
       return Buffer.concat(chunks);
     });

@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "description": "Route pi's 4 core tools (read, bash, edit, write) over SSH to a remote host. Works as if the filesystem is local.",
   "keywords": ["pi-package", "ssh", "remote", "transport"],
+  "type": "module",
+  "scripts": {
+    "test": "node tests/remote-bash-wrapper.mjs",
+    "test:real-ssh": "node tests/real-ssh-bash-timeout.mjs"
+  },
   "pi": {
     "extensions": ["./extensions"]
   }

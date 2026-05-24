@@ -40,11 +40,13 @@ Once loaded, use `/ssh` in the chat:
 
 ## How it works
 
-The extension wraps pi's built-in tool creation functions (`createReadTool`, `createBashTool`, `createWriteTool`, `createEditTool`) with custom **pluggable operations** that route all file I/O and command execution over SSH.
+The extension wraps pi's built-in tool creation functions (`createReadTool`, `createBashTool`, `createWriteTool`, `createEditTool`) with custom **pluggable operations** that route file I/O and command execution over SSH. The real pi tools still own validation, rendering, output truncation, diffing, and mutation queueing.
 
-- Uses SSH **ControlMaster** for connection sharing (persistent master socket)
-- Uses a **persistent PTY shell** for interactive commands (streaming output)
-- Falls back to **one-shot SSH** for binary file reads and large writes
+- Uses one-shot non-interactive SSH bash processes for bash tool calls
+- Streams remote stdout and stderr into pi's normal bash output accumulator
+- Closes command stdin with `/dev/null`, matching local pi bash execution
+- Terminates the remote command process group on timeout
+- Uses one-shot SSH for binary file reads and large writes
 - **Lazy connection** — the SSH handshake only happens when the LLM first calls a tool
 - Paths are automatically mapped: `localCwd/file.ts` → `remoteCwd/file.ts`, `~/file` → `~/file`
 
